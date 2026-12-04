@@ -665,7 +665,7 @@ const App={
     Modal.abrir(`<h2>${primeira?'Antes de começar':'Meus dados'}</h2><p style="color:var(--tx2)">Seu nome aparece como autor das ocorrências e nos pareceres que você enviar aos colegas.</p>
       <label>Posto/graduação e nome</label><input id="euNome" value="${esc(e.nome)}" placeholder="ex.: 3º Sgt BM Fulano">
       <label>Município padrão das novas ocorrências</label><input id="euMun" value="${esc(Config.municipioPadrao())}" list="listaMun2"><datalist id="listaMun2">${Object.keys(Config.siglas()).map(m=>`<option value="${esc(m)}">`).join('')}</datalist>
-      <label>Conta Google para o Drive (opcional)</label><input id="euConta" type="email" value="${esc(Config.conta())}" placeholder="ex.: 10215ssci@gmail.com">
+      <label>Conta Google para o Drive (opcional)</label><input id="euConta" type="email" value="${esc(Config.conta())}" placeholder="ex.: ssci.seuquartel@gmail.com">
       <div class="acoes"><button class="pri" id="euOk">Salvar</button></div>`);
     $('#euOk').onclick=()=>{Eu.set({nome:$('#euNome').value.trim()});localStorage.setItem('p360_conta',$('#euConta').value.trim());localStorage.setItem('p360_munPadrao',$('#euMun').value.trim()||'Alfredo Wagner');Modal.fechar();toast('Dados salvos.')}},
   siglas(){const t=Config.siglas();
@@ -1674,14 +1674,40 @@ const Editor={
 };
 
 /* ---------- GOOGLE DRIVE (mesmo acesso do Vistoria: escopo drive.file) ---------- */
+// ── BARREIRA DE CONTA ──
+// Cada aparelho fica vinculado a UMA conta Google: a primeira que fizer login aqui.
+// Se alguém entrar com outra conta, o app não envia nada sem confirmação expressa,
+// para que arquivos de pessoas diferentes nunca se misturem no mesmo Drive.
+// chave local: 'ssci_drive_conta' (escrita direto nas funções, para valer mesmo se outra parte do script falhar antes)
+function gdriveContaVinculada(){ try{ return (localStorage.getItem('ssci_drive_conta')||'').toLowerCase(); }catch(e){ return ''; } }
+function gdriveConferirConta(tok){
+  return fetch('https://www.googleapis.com/drive/v3/about?fields=user(emailAddress)', {headers:{Authorization:'Bearer '+tok}})
+    .then(function(r){ if(!r.ok) throw new Error('não consegui confirmar a conta do Drive'); return r.json(); })
+    .then(function(j){
+      var email = ((j.user && j.user.emailAddress)||'').toLowerCase();
+      if(!email) throw new Error('não consegui confirmar a conta do Drive');
+      var vinc = gdriveContaVinculada();
+      if(!vinc){ try{ localStorage.setItem('ssci_drive_conta', email); }catch(e){} return tok; }
+      if(vinc === email) return tok;
+      var troca = window.confirm('Este aparelho está vinculado à conta do Drive:\n' + vinc + '\n\nVocê entrou com outra conta:\n' + email +
+        '\n\nOK = passar a usar ' + email + ' neste aparelho daqui em diante.\nCancelar = não enviar nada.');
+      if(troca){
+        try{ localStorage.setItem('ssci_drive_conta', email); localStorage.removeItem('vistoria_gdrive_pasta'); localStorage.removeItem('p360_gdrive_pasta'); }catch(e){}
+        return tok;
+      }
+      try{ google.accounts.oauth2.revoke(tok, function(){}); }catch(e){}
+      throw new Error('a conta ' + email + ' não é a vinculada a este aparelho (' + vinc + '); nada foi enviado');
+    });
+}
+
 const Drive={
   CLIENT:'659798983978-pfasthvc84fgeltrke8mm8idfgv8cn1l.apps.googleusercontent.com',PASTA:'Perícia 360',tok:{t:null,ate:0},
   disponivel(){return location.protocol==='https:'||location.hostname==='localhost'},
   motivo(){return 'O Drive só funciona com o app aberto pelo endereço do GitHub Pages (https). Aberto como arquivo no aparelho, use Baixar/Compartilhar ou o 📥 Importar, escolhendo "Drive" na lista de origens do celular.'},
   gis(){return new Promise((ok,er)=>{if(window.google&&google.accounts&&google.accounts.oauth2)return ok();const sc=document.createElement('script');sc.src='https://accounts.google.com/gsi/client';sc.async=true;sc.onload=()=>ok();sc.onerror=()=>er(new Error('sem internet ou o Google não respondeu'));document.head.appendChild(sc)})},
   async token(){if(this.tok.t&&Date.now()<this.tok.ate)return this.tok.t;await this.gis();
-    return new Promise((ok,er)=>{const o={client_id:this.CLIENT,scope:'https://www.googleapis.com/auth/drive.file',callback:r=>{if(r&&r.access_token){this.tok={t:r.access_token,ate:Date.now()+(Number(r.expires_in||3600)-120)*1000};ok(r.access_token)}else er(new Error((r&&(r.error_description||r.error))||'login não concluído'))},error_callback:e=>er(new Error((e&&(e.message||e.type))||'login cancelado'))};
-      const conta=Config.conta();if(conta)o.login_hint=conta;google.accounts.oauth2.initTokenClient(o).requestAccessToken({prompt:''})})},
+    return new Promise((ok,er)=>{const o={client_id:this.CLIENT,scope:'https://www.googleapis.com/auth/drive.file',callback:r=>{if(r&&r.access_token){const exp=Number(r.expires_in||3600);gdriveConferirConta(r.access_token).then(t=>{this.tok={t,ate:Date.now()+(exp-120)*1000};ok(t)},er)}else er(new Error((r&&(r.error_description||r.error))||'login não concluído'))},error_callback:e=>er(new Error((e&&(e.message||e.type))||'login cancelado'))};
+      const conta=Config.conta()||gdriveContaVinculada();if(conta)o.login_hint=conta;google.accounts.oauth2.initTokenClient(o).requestAccessToken({prompt:gdriveContaVinculada()?'':'select_account'})})},
   async api(url,tok,opt){opt=opt||{};opt.headers=Object.assign({Authorization:'Bearer '+tok},opt.headers||{});const r=await window.fetch(url,opt);if(!r.ok){const t=await r.text();throw new Error('Drive '+r.status+': '+t.slice(0,120))}return r},
   async pasta(tok){const salvo=localStorage.getItem('p360_gdrive_pasta');
     const busca=async()=>{const q=encodeURIComponent(`name='${this.PASTA}' and mimeType='application/vnd.google-apps.folder' and trashed=false`);const j=await (await this.api('https://www.googleapis.com/drive/v3/files?q='+q+'&fields=files(id)',tok)).json();
